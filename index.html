@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Varna Go Smooth - LIVE GPS</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+    <style>
+        body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        #map { height: 100vh; width: 100vw; z-index: 1; }
+        #ui-overlay {
+            position: absolute; top: 15px; left: 15px; z-index: 1000;
+            background: rgba(255, 255, 255, 0.95); padding: 20px;
+            border-radius: 15px; box-shadow: 0 10px 30px rgba(0,0,0,0.15);
+            width: 300px; backdrop-filter: blur(5px);
+        }
+        .metric { margin-bottom: 15px; }
+        .label { font-size: 12px; color: #666; text-transform: uppercase; font-weight: bold; }
+        .value { font-size: 20px; font-weight: 800; color: #2d3436; }
+        .status-box { padding: 15px; border-radius: 10px; text-align: center; font-weight: bold; margin-top: 10px; }
+        .status-go { background: #dff9fb; color: #0984e3; border: 1px solid #74b9ff; }
+        .status-run { background: #ffeaa7; color: #d63031; border: 1px solid #fab1a0; animation: pulse 1s infinite; }
+        select, button { width: 100%; padding: 12px; border-radius: 8px; border: 1px solid #ddd; margin-top: 10px; font-size: 15px; cursor: pointer; }
+        button { background: #0984e3; color: white; border: none; font-weight: bold; }
+        @keyframes pulse { 0% { transform: scale(1); } 50% { transform: scale(1.02); } 100% { transform: scale(1); } }
+        
+        /* Тази малка CSS магия кара маркерите да се плъзгат гладко */
+        .leaflet-marker-icon { transition: transform 2s linear; } 
+    </style>
+</head>
+<body>
+
+<div id="ui-overlay">
+    <h2 style="margin:0 0 15px 0">🚌 Варна GPS Live</h2>
+    <div class="metric"><div class="label">Избрана линия</div>
+        <select id="line-select" onchange="updateNav()">
+            <option value="148">Линия 148 (Червен)</option>
+            <option value="409">Линия 409 (Син)</option>
+        </select>
+    </div>
+    <div class="metric"><div class="label">Темпо на ходене</div>
+        <select id="speed-select" onchange="updateNav()">
+            <option value="1.4">🚶 Нормално (5 км/ч)</option>
+            <option value="1.0">🐢 Лежерно (3.6 км/ч)</option>
+            <option value="2.2">🏃 Тичане (8 км/ч)</option>
+        </select>
+    </div>
+    <div id="nav-info" style="display:none">
+        <div class="metric"><div class="label">Най-близка спирка: <span id="stop-name" style="color:#0984e3">---</span></div>
+        <div class="value" id="dist-val">0 м</div></div>
+        <div id="status-msg" class="status-box">Изчисляване...</div>
+    </div>
+    
+    <button id="live-btn" onclick="toggleLive()">🔴 ВКЛЮЧИ GPS</button>
+    <p style="font-size:11px; color:#999; margin-top:10px">Кликни на картата, за да маркираш къде си.</p>
+</div>
+
+<div id="map"></div>
+
+<script>
+    const map = L.map('map', {zoomControl: false}).setView([43.2100, 27.9200], 14);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png').addTo(map);
+
+    let userPos = [43.2155, 27.9290];
+    let userMarker = L.marker(userPos, {icon: L.icon({iconUrl: 'https://cdn-icons-png.flaticon.com/512/3603/3603850.png', iconSize: [35, 35], iconAnchor: [17,35]})}).addTo(map);
+    let busMarkers = {};
+    let walkRouteLine = L.polyline([], {color: 'orange', weight: 5, dashArray: '10, 10'}).addTo(map);
+    let liveInterval = null;
+    let currentTargetStopCoords = null;
+
+    map.on('click', (e) => {
+        userPos = [e.latlng.lat, e.latlng.lng];
+        userMarker.setLatLng(userPos);
+        updateNav();
+    });
+
+    // Изчертаваме маршрутите при зареждане
+    async function loadRouteLines() {
+        const res = await fetch(`http://localhost:8000/api/routes_data`);
+        const routesData = await res.json();
+        for (const [lineId, data] of Object.entries(routesData)) {
+            let fullPath = [];
+            data.stops.forEach(stop => {
+                if (stop.path_to_next) fullPath.push(...stop.path_to_next);
+            });
+            L.polyline(fullPath, {color: data.color, weight: 4, opacity: 0.5}).addTo(map);
+            data.stops.forEach(stop => {
+                L.circleMarker([stop.lat, stop.lon], {radius: 5, color: data.color, fillOpacity: 1})
+                 .bindPopup(`<b>${stop.name}</b>`).addTo(map);
+            });
+        }
+    }
+
+    // Дърпаме GPS данните на рейсовете
+    async function updateBuses() {
+        const res = await fetch(`http://localhost:8000/api/buses`);
+        const buses = await res.json();
+        
+        for (const [id, data] of Object.entries(buses)) {
+            if (!busMarkers[id]) {
+                const icon = L.divIcon({
+                    className: 'custom-bus', 
+                    html: `<div style="background-color:${data.color}; color:white; width:30px; height:30px; border-radius:50%; text-align:center; line-height:30px; font-weight:bold; border:2px solid white; box-shadow: 0 0 8px rgba(0,0,0,0.5);">${id}</div>`,
+                    iconSize: [34, 34], iconAnchor: [17, 17]
+                });
+                busMarkers[id] = L.marker([data.lat, data.lon], {icon: icon, zIndexOffset: 1000}).addTo(map);
+            } else {
+                busMarkers[id].setLatLng([data.lat, data.lon]);
+            }
+        }
+        calculateTime(); // Смятаме времето всеки път, щом рейсът мръдне
+    }
+
+    // Обновяваме нашата навигация до спирката
+    async function updateNav() {
+        const lineId = document.getElementById('line-select').value;
+        const navRes = await fetch(`http://localhost:8000/api/navigation?u_lat=${userPos[0]}&u_lon=${userPos[1]}&line_id=${lineId}`);
+        const nav = await navRes.json();
+
+        document.getElementById('nav-info').style.display = 'block';
+        document.getElementById('stop-name').innerText = nav.stop_name;
+        document.getElementById('dist-val').innerText = Math.round(nav.distance) + " м";
+        
+        walkRouteLine.setLatLngs(nav.path);
+        currentTargetStopCoords = nav.target_stop_coords;
+        calculateTime(nav.distance);
+    }
+
+    // Математиката за времето "Ще успея ли?"
+    function calculateTime(walkDistance = parseFloat(document.getElementById('dist-val').innerText)) {
+        const lineId = document.getElementById('line-select').value;
+        const walkSpeed = parseFloat(document.getElementById('speed-select').value);
+        const statusMsg = document.getElementById('status-msg');
+
+        if (!busMarkers[lineId] || !currentTargetStopCoords) return;
+
+        // Намираме на какво разстояние е автобусът от спирката по права линия
+        const busLatLng = busMarkers[lineId].getLatLng();
+        const distBusToStop = map.distance(busLatLng, currentTargetStopCoords);
+        
+        // Груба сметка: приемаме, че в градски условия рейсът се движи средно с 20 км/ч (5.5 м/сек)
+        const busTimeSeconds = distBusToStop / 5.5; 
+        const walkTimeSeconds = walkDistance / walkSpeed;
+
+        if (distBusToStop < 50) {
+            statusMsg.innerText = "РЕЙСЪТ Е НА СПИРКАТА!";
+            statusMsg.className = "status-box status-run";
+        } else if (walkTimeSeconds < busTimeSeconds) {
+            statusMsg.innerText = "ЩЕ УСПЕЕШ СЪС СИГУРНОСТ";
+            statusMsg.className = "status-box status-go";
+        } else if (walkTimeSeconds < busTimeSeconds + 60) {
+            statusMsg.innerText = "ТИЧАЙ, ИДВА!";
+            statusMsg.className = "status-box status-run";
+        } else {
+            statusMsg.innerText = "ВЕРОЯТНО ЩЕ ГО ИЗПУСНЕШ";
+            statusMsg.className = "status-box status-dead";
+        }
+    }
+
+    function toggleLive() {
+        const btn = document.getElementById('live-btn');
+        if (liveInterval) {
+            clearInterval(liveInterval);
+            liveInterval = null;
+            btn.innerText = "🔴 ВКЛЮЧИ GPS";
+            btn.style.background = "#0984e3";
+        } else {
+            btn.innerText = "⏸ ПАУЗИРАЙ";
+            btn.style.background = "#2ed573";
+            // Дърпаме данни на всеки 3 секунди
+            liveInterval = setInterval(updateBuses, 3000);
+            updateBuses();
+        }
+    }
+
+    loadRouteLines().then(() => updateNav());
+</script>
+</body>
+</html>

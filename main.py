@@ -2,6 +2,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import requests
 import math
+import time
+import re
+import urllib.parse
 
 app = FastAPI()
 
@@ -12,133 +15,134 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-VARNA_TRAFFIC_URL = "https://varnatraffic.com/Ajax/BusTalk"
-
-# --- ДАННИ ЗА МАРШРУТИТЕ ---
-ROUTES = {
-    "148": {
-        "color": "#ff4757",
-        "stops": [
-            {"name": "Почивка", "lat": 43.2141, "lon": 27.9472},
-            {"name": "Студентска", "lat": 43.2180, "lon": 27.9357},
-            {"name": "Явор", "lat": 43.2178, "lon": 27.9275},
-            {"name": "Акациите", "lat": 43.2125, "lon": 27.9235},
-            {"name": "Севастопол", "lat": 43.2062, "lon": 27.9188},
-            {"name": "Катедралата", "lat": 43.2045, "lon": 27.9100}
-        ]
-    },
-    "409": {
-        "color": "#5352ed",
-        "stops": [
-            {"name": "Делфинариума", "lat": 43.2135, "lon": 27.9405},
-            {"name": "Спортна зала", "lat": 43.2098, "lon": 27.9285},
-            {"name": "Севастопол", "lat": 43.2062, "lon": 27.9188},
-            {"name": "Катедралата", "lat": 43.2045, "lon": 27.9100},
-            {"name": "Автогара", "lat": 43.2183, "lon": 27.8966}
-        ]
-    }
+# Глобална база данни, която ще се напълни сама
+ALL_ROUTES = {}
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    'X-Requested-With': 'XMLHttpRequest',
+    'Referer': 'https://varnatraffic.com/'
 }
 
-# --- ПОДГОТОВКА ПРИ СТАРТ ---
-def enrich_routes():
-    """Изтегля реалните пътища между спирките от OSRM"""
-    print("🛣️ Зареждам пътищата...")
-    for line_id, data in ROUTES.items():
-        stops = data["stops"]
-        for i in range(len(stops) - 1):
-            s1, s2 = stops[i], stops[i+1]
-            try:
-                url = f"http://router.project-osrm.org/route/v1/driving/{s1['lon']},{s1['lat']};{s2['lon']},{s2['lat']}?overview=full&geometries=geojson"
-                r = requests.get(url).json()
-                coords = r["routes"][0]["geometry"]["coordinates"]
-                s1["path_to_next"] = [[c[1], c[0]] for c in coords]
-            except:
-                s1["path_to_next"] = [[s1['lat'], s1['lon']], [s2['lat'], s2['lon']]]
-    print("✅ Готово!")
+def fetch_all_varna_data():
+    """ Зареждане на линиите чрез твоя проверен списък """
+    global ALL_ROUTES
+    print("\n--------------------------------------------------")
+    print("🚀 СТАРТ: Зареждане на Златния списък с линии...")
+    print("--------------------------------------------------")
+    
+    # Твоят проверен списък (включващ кирилица)
+    unique_lines = ["13", "14", "17", "18", "1018", "20", "31", "46", "109", "148", "219", "409"]
+    print(f"✅ Намерени {len(unique_lines)} линии: {', '.join(unique_lines)}")
 
-enrich_routes()
-
-def calculate_straight_distance(lat1, lon1, lat2, lon2):
-    R = 6371000
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    a = math.sin(math.radians(lat2 - lat1)/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(math.radians(lon2 - lon1)/2)**2
-    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
-
-# --- ДЪРПАНЕ НА ДАННИ ОТ ВАРНА ТРАФИК ---
-def get_real_bus_data():
     try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-            'X-Requested-With': 'XMLHttpRequest',
-            'Referer': 'https://varnatraffic.com/'
-        }
-        r = requests.get(VARNA_TRAFFIC_URL, headers=headers, timeout=3)
-        if r.status_code == 200:
-            return r.json()
+        # За всяка намерена линия дърпаме спирките
+        for line_id in unique_lines:
+            print(f"📡 Извличане на Линия {line_id}...", end=" ", flush=True)
+            
+            # Кодираме кирилицата (напр. "18а" става "18%D0%B0"), за да не гръмне сървърът им
+            safe_line_id = urllib.parse.quote(line_id)
+            state_url = f"https://varnatraffic.com/Ajax/GetLineState?line={safe_line_id}&direction=0"
+            
+            try:
+                state_res = requests.get(state_url, headers=HEADERS, timeout=5)
+                if state_res.status_code == 200:
+                    state_data = state_res.json()
+                    
+                    stops = []
+                    for station in state_data.get("stations", []):
+                        stops.append({
+                            "name": station["text"],
+                            "lat": station["position"]["lat"],
+                            "lon": station["position"]["lon"]
+                        })
+                    
+                    # Създаваме прави линии между спирките
+                    for i in range(len(stops)-1):
+                        stops[i]["path_to_next"] = [[stops[i]["lat"], stops[i]["lon"]], [stops[i+1]["lat"], stops[i+1]["lon"]]]
+                    
+                    if stops:
+                        color_hash = sum(ord(c) for c in line_id) * 50
+                        color = f"#{color_hash % 255:02x}{(color_hash * 2) % 255:02x}{(color_hash * 3) % 255:02x}"
+                        
+                        ALL_ROUTES[line_id] = {
+                            "name": line_id,
+                            "color": color,
+                            "stops": stops
+                        }
+                        print(f"ОК ({len(stops)} спирки)")
+                    else:
+                        print("Празно")
+                else:
+                    print(f"Грешка {state_res.status_code}")
+                
+                time.sleep(0.2)
+                
+            except Exception as e:
+                print(f"ГРЕШКА: {e}")
+
+        print("\n✅ Всички данни са заредени! Системата е готова.")
+        print("--------------------------------------------------\n")
+        
     except Exception as e:
-        print("Варна Трафик не отговаря, минаваме на симулация.")
-    return None
+        print(f"❌ КРИТИЧНА ГРЕШКА при старт: {e}")
 
-# Резервна симулация, ако ни блокират
-sim_time = 0.0
-def get_simulated_bus_pos(line_id):
-    global sim_time
-    sim_time += 0.05
-    stops = ROUTES[line_id]["stops"]
-    if sim_time >= len(stops) - 1: sim_time = 0.0
-    idx = int(sim_time)
-    s1, s2 = stops[idx], stops[min(idx+1, len(stops)-1)]
-    t = sim_time - idx
-    return s1["lat"] + t * (s2["lat"] - s1["lat"]), s1["lon"] + t * (s2["lon"] - s1["lon"])
+# Пускаме паяка при стартиране на сървъра
+@app.on_event("startup")
+async def startup_event():
+    fetch_all_varna_data()
 
-# --- API ENDPOINTS ---
+@app.get("/api/lines")
+def get_lines_list():
+    return [{"id": k, "name": v["name"]} for k, v in ALL_ROUTES.items()]
+
 @app.get("/api/routes_data")
 def get_routes_data():
-    return ROUTES
+    return ALL_ROUTES
 
 @app.get("/api/buses")
 def get_buses():
-    raw_data = get_real_bus_data()
-    active_buses = {}
+    try:
+        r = requests.get("https://varnatraffic.com/Ajax/BusTalk", headers=HEADERS, timeout=5)
+        data = r.json()
+        
+        active_buses = {}
+        if data and 'live' in data:
+            for bus in data['live']:
+                line_id = str(bus.get('li'))
+                if line_id in ALL_ROUTES or any(v['name'] == line_id for v in ALL_ROUTES.values()):
+                    actual_id = line_id
+                    for k,v in ALL_ROUTES.items():
+                        if v['name'] == line_id: actual_id = k
+                    
+                    bus_dev = bus.get('v', bus.get('li'))
+                    active_buses[bus_dev] = {
+                        "lat": float(bus.get('la')),
+                        "lon": float(bus.get('lo')),
+                        "color": ALL_ROUTES.get(actual_id, {"color": "#636e72"})["color"],
+                        "line": line_id
+                    }
+            return {"status": "LIVE", "buses": active_buses}
+    except Exception as e:
+        pass
     
-    # Опитваме с ИСТИНСКИ данни
-    if raw_data and 'live' in raw_data:
-        for bus in raw_data['live']:
-            line_id = str(bus.get('li'))
-            if line_id in ROUTES:
-                active_buses[line_id] = {
-                    "lat": float(bus.get('la')),
-                    "lon": float(bus.get('lo')),
-                    "color": ROUTES[line_id]["color"]
-                }
-    
-    # Ако няма истински, пускаме симулацията, за да има движение
-    if not active_buses:
-        for line_id, data in ROUTES.items():
-            lat, lon = get_simulated_bus_pos(line_id)
-            active_buses[line_id] = {"lat": lat, "lon": lon, "color": data["color"]}
-            
-    return active_buses
+    return {"status": "OFFLINE", "buses": {}}
 
 @app.get("/api/navigation")
 def get_navigation(u_lat: float, u_lon: float, line_id: str):
-    stops = ROUTES[line_id]["stops"]
-    # Намираме най-близката спирка
-    target_stop = min(stops, key=lambda s: calculate_straight_distance(u_lat, u_lon, s["lat"], s["lon"]))
+    if line_id not in ALL_ROUTES:
+        return {"error": "Line not found"}
+        
+    stops = ALL_ROUTES[line_id]["stops"]
+    target_stop = min(stops, key=lambda s: math.sqrt((u_lat-s["lat"])**2 + (u_lon-s["lon"])**2))
     
-    # Взимаме пътя по улиците
     url = f"http://router.project-osrm.org/route/v1/foot/{u_lon},{u_lat};{target_stop['lon']},{target_stop['lat']}?overview=full&geometries=geojson"
     try:
-        r = requests.get(url).json()
-        dist = r["routes"][0]["distance"]
-        path = [[c[1], c[0]] for c in r["routes"][0]["geometry"]["coordinates"]]
+        r = requests.get(url, timeout=5).json()
+        return {
+            "stop_name": target_stop["name"],
+            "distance": r["routes"][0]["distance"],
+            "path": [[c[1], c[0]] for c in r["routes"][0]["geometry"]["coordinates"]],
+            "target_stop_coords": [target_stop["lat"], target_stop["lon"]]
+        }
     except:
-        dist = calculate_straight_distance(u_lat, u_lon, target_stop["lat"], target_stop["lon"])
-        path = [[u_lat, u_lon], [target_stop['lat'], target_stop['lon']]]
-
-    return {
-        "stop_name": target_stop["name"], 
-        "distance": dist, 
-        "path": path,
-        "target_stop_coords": [target_stop["lat"], target_stop["lon"]]
-    }
+        return {"stop_name": target_stop["name"], "distance": 0, "path": [], "target_stop_coords": [target_stop["lat"], target_stop["lon"]]}

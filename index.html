@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <title>Varna Go Universal</title>
+    <title>Varna Go Pro</title>
     <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
     <style>
@@ -15,6 +15,11 @@
         .gps-btn { background: #2d3436; }
         select { width: 100%; padding: 12px; margin-top: 8px; border-radius: 8px; border: 1px solid #dfe4ea; font-size: 15px; }
         .info-panel { background: #f8f9fa; padding: 10px; border-radius: 10px; margin-top: 10px; font-size: 13px; border: 1px solid #eee; }
+        
+        /* 🚀 ТАЙНАТА ЗА ПЛАВНОТО ДВИЖЕНИЕ НА ИКОНКИТЕ */
+        .leaflet-marker-icon {
+            transition: transform 2s linear;
+        }
     </style>
 </head>
 <body>
@@ -47,17 +52,15 @@
     let userMarker = L.marker(userPos).addTo(map);
     let busMarkers = {};
     let walkLine = L.polyline([], {color: '#f0932b', weight: 4, dashArray: '5, 10'}).addTo(map);
-    let currentLineRoute = L.polyline([], {weight: 2, opacity: 0.3}).addTo(map);
     let liveInterval = null;
 
-    // 1. Попълваме списъка с линии динамично
+    // Вече ползваме относителни пътища (/api/...)
     async function initApp() {
         try {
-            const r = await fetch('http://localhost:8000/api/lines');
+            const r = await fetch('/api/lines');
             const lines = await r.json();
             const select = document.getElementById('line-select');
             
-            // Сортираме ги по име за по-лесно търсене
             lines.sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
             
             lines.forEach(line => {
@@ -85,20 +88,43 @@
     }
 
     async function updateBuses() {
-        const r = await fetch('http://localhost:8000/api/buses');
-        const data = await r.json();
-        
-        for (const [id, bus] of Object.entries(data.buses)) {
-            if (!busMarkers[id]) {
-                const icon = L.divIcon({
-                    className: '',
-                    html: `<div style="background:${bus.color}; color:white; border-radius:50%; width:25px; height:25px; text-align:center; line-height:25px; font-weight:bold; border:2px solid white; box-shadow: 0 2px 5px rgba(0,0,0,0.5); font-size:10px;">${bus.line}</div>`,
-                    iconSize: [25, 25]
+        try {
+            const r = await fetch('/api/buses');
+            const data = await r.json();
+            
+            for (const [id, bus] of Object.entries(data.buses)) {
+                // Създаваме HTML за иконката със стрелка според азимута
+                const htmlContent = `
+                    <div style="position:relative; width: 32px; height: 32px;">
+                        <div style="position:absolute; width:100%; height:100%; transform: rotate(${bus.azimuth}deg);">
+                            <div style="position:absolute; top:-6px; left:11px; width:0; height:0; border-left:5px solid transparent; border-right:5px solid transparent; border-bottom:10px solid ${bus.color};"></div>
+                        </div>
+                        <div style="position:absolute; width:100%; height:100%; background:${bus.color}; color:white; border-radius:50%; text-align:center; line-height:28px; font-weight:bold; font-size:12px; border:2px solid white; box-sizing: border-box; box-shadow: 0 2px 4px rgba(0,0,0,0.3);">
+                            ${bus.line}
+                        </div>
+                    </div>
+                `;
+
+                const customIcon = L.divIcon({
+                    className: '', // Оставяме празно, за да хване главния CSS
+                    html: htmlContent,
+                    iconSize: [32, 32],
+                    iconAnchor: [16, 16]
                 });
-                busMarkers[id] = L.marker([bus.lat, bus.lon], {icon: icon}).addTo(map);
-            } else {
-                busMarkers[id].setLatLng([bus.lat, bus.lon]);
+
+                if (!busMarkers[id]) {
+                    // Нов автобус
+                    busMarkers[id] = L.marker([bus.lat, bus.lon], {icon: customIcon}).addTo(map);
+                    busMarkers[id].bindPopup(`<b>Код: ${bus.line}</b><br>Скорост: ${bus.speed} км/ч<br>Тип: ${bus.type === 'trolley' ? 'Тролей 🚎' : 'Автобус 🚌'}`);
+                } else {
+                    // Съществуващ автобус - местим го (ще стане плавно заради CSS) и обновяваме иконката
+                    busMarkers[id].setLatLng([bus.lat, bus.lon]);
+                    busMarkers[id].setIcon(customIcon);
+                    busMarkers[id]._popup.setContent(`<b>Код: ${bus.line}</b><br>Скорост: ${bus.speed} км/ч<br>Тип: ${bus.type === 'trolley' ? 'Тролей 🚎' : 'Автобус 🚌'}`);
+                }
             }
+        } catch (e) {
+            console.error("Грешка при дърпане на автобуси:", e);
         }
     }
 
@@ -106,14 +132,13 @@
         const lineId = document.getElementById('line-select').value;
         if(!lineId) return;
 
-        const r = await fetch(`http://localhost:8000/api/navigation?u_lat=${userPos[0]}&u_lon=${userPos[1]}&line_id=${lineId}`);
+        const r = await fetch(`/api/navigation?u_lat=${userPos[0]}&u_lon=${userPos[1]}&line_id=${lineId}`);
         const nav = await r.json();
         
         document.getElementById('stop-name').innerText = nav.stop_name;
         document.getElementById('dist-val').innerText = Math.round(nav.distance);
         walkLine.setLatLngs(nav.path);
         
-        // Мащабираме картата, за да се вижда пътя
         if(nav.path.length > 0) map.fitBounds(walkLine.getBounds(), {padding: [50, 50]});
     }
 
@@ -124,7 +149,8 @@
             document.getElementById('live-btn').innerText = "🔴 ВКЛЮЧИ РАДАР";
             document.getElementById('live-btn').style.background = "#0984e3";
         } else {
-            liveInterval = setInterval(updateBuses, 3000);
+            // Вече можем да питаме нашия сървър на всеки 2 секунди, защото е светкавичен!
+            liveInterval = setInterval(updateBuses, 2000);
             updateBuses();
             document.getElementById('live-btn').innerText = "⏸ ПАУЗА";
             document.getElementById('live-btn').style.background = "#2ed573";

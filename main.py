@@ -1,10 +1,13 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+import asyncio
+import websockets
+import json
 import requests
 import math
 import time
-import re
 import urllib.parse
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 app = FastAPI()
 
@@ -15,31 +18,31 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Глобална база данни, която ще се напълни сама
+# Глобална памет
 ALL_ROUTES = {}
+ACTIVE_BUSES = {} # Тук ще държим винаги най-пресните координати!
+
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     'X-Requested-With': 'XMLHttpRequest',
     'Referer': 'https://varnatraffic.com/'
 }
 
+# ---------------------------------------------------------
+# 1. СТАТИЧНИ ДАННИ (За чертане на пътищата)
+# ---------------------------------------------------------
 def fetch_all_varna_data():
-    """ Зареждане на линиите чрез твоя проверен списък """
+    """ Зареждаме спирките от стария сайт, за да начертаем картата """
     global ALL_ROUTES
     print("\n--------------------------------------------------")
-    print("🚀 СТАРТ: Зареждане на Златния списък с линии...")
+    print("🗺️ [КАРТА] СТАРТ: Зареждане на Златния списък със спирки...")
     print("--------------------------------------------------")
     
-    # Твоят проверен списък (включващ кирилица)
     unique_lines = ["13", "14", "17", "18", "1018", "20", "31", "46", "109", "148", "219", "409"]
-    print(f"✅ Намерени {len(unique_lines)} линии: {', '.join(unique_lines)}")
-
+    
     try:
-        # За всяка намерена линия дърпаме спирките
         for line_id in unique_lines:
-            print(f"📡 Извличане на Линия {line_id}...", end=" ", flush=True)
-            
-            # Кодираме кирилицата (напр. "18а" става "18%D0%B0"), за да не гръмне сървърът им
+            print(f"📡 [КАРТА] Извличане на Линия {line_id}...", end=" ", flush=True)
             safe_line_id = urllib.parse.quote(line_id)
             state_url = f"https://varnatraffic.com/Ajax/GetLineState?line={safe_line_id}&direction=0"
             
@@ -56,7 +59,6 @@ def fetch_all_varna_data():
                             "lon": station["position"]["lon"]
                         })
                     
-                    # Създаваме прави линии между спирките
                     for i in range(len(stops)-1):
                         stops[i]["path_to_next"] = [[stops[i]["lat"], stops[i]["lon"]], [stops[i+1]["lat"], stops[i+1]["lon"]]]
                     
@@ -74,22 +76,93 @@ def fetch_all_varna_data():
                         print("Празно")
                 else:
                     print(f"Грешка {state_res.status_code}")
-                
                 time.sleep(0.2)
-                
             except Exception as e:
                 print(f"ГРЕШКА: {e}")
-
-        print("\n✅ Всички данни са заредени! Системата е готова.")
         print("--------------------------------------------------\n")
-        
     except Exception as e:
-        print(f"❌ КРИТИЧНА ГРЕШКА при старт: {e}")
+        print(f"❌ [КАРТА] КРИТИЧНА ГРЕШКА при старт: {e}")
 
-# Пускаме паяка при стартиране на сървъра
+# ---------------------------------------------------------
+# 2. НОВИЯТ ДВИГАТЕЛ: WebSocket Слушател (Заден фон)
+# ---------------------------------------------------------
+async def listen_to_livetransport():
+    uri = "wss://api.livetransport.eu/varna"
+    headers = {
+        "Origin": "https://livetransport.eu",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    }
+    
+    global ACTIVE_BUSES
+    
+    # Безкраен цикъл за автоматично рестартиране при падане на връзката
+    while True:
+        print(f"\n🔌 [СОКЕТ] Опит за отваряне на връзка към {uri}...")
+        try:
+            async with websockets.connect(uri, additional_headers=headers) as websocket:
+                print("✅ [СОКЕТ] Връзката е УСПЕШНА! Започваме да смучем данни...")
+                
+                # Докато връзката е жива, чакаме нови пакети
+                while True:
+                    message = await websocket.recv()
+                    data = json.loads(message)
+                    
+                    print(f"📥 [СОКЕТ] Нов пакет! Обработвам {len(data)} машини по улиците...")
+                    
+                    new_buses = {}
+                    for item in data:
+                        try:
+                            bus_id = str(item[0]) # ID на рейса
+                            bus_type = item[1]    # 'bus' или 'trolley'
+                            internal_line = item[2] # напр. TASRUD_61
+                            
+                            # Вземаме координатите
+                            lat = float(item[6][0])
+                            lon = float(item[6][1])
+                            
+                            # Вземаме азимут и скорост (ако ги има)
+                            azimuth = int(item[7]) if len(item) > 7 else 0
+                            speed = int(item[8]) if len(item) > 8 else 0
+                            
+                            # Тъй като вътрешните кодове са дълги (TASRUD_61), временно ще показваме
+                            # само числото на картата (напр. 61), докато не ги мапнем към реалните!
+                            display_name = internal_line.replace("TASRUD_", "") 
+                            
+                            # Оцветяваме ги: Сини за автобус, Червени за тролей
+                            color = "#0984e3" if bus_type == "bus" else "#d63031"
+                            
+                            new_buses[bus_id] = {
+                                "lat": lat,
+                                "lon": lon,
+                                "line": display_name,
+                                "type": bus_type,
+                                "azimuth": azimuth,
+                                "speed": speed,
+                                "color": color
+                            }
+                        except Exception as e:
+                            print(f"⚠️ [СОКЕТ] Грешка при парсване на машина {item}: {e}")
+                            
+                    # Записваме новите данни в паметта
+                    ACTIVE_BUSES = new_buses
+                    print(f"🔄 [СОКЕТ] Глобалната памет е обновена с {len(ACTIVE_BUSES)} живи координати.")
+                    
+        except websockets.exceptions.ConnectionClosed as e:
+            print(f"⚠️ [СОКЕТ] Сървърът затвори връзката (Ping/Pong Timeout). Код: {e}")
+        except Exception as e:
+            print(f"❌ [СОКЕТ] Фатален срив: {e}")
+            
+        print("⏳ [СОКЕТ] Изчаквам 5 секунди преди нов опит за свързване...")
+        await asyncio.sleep(5)
+
+# ---------------------------------------------------------
+# 3. СТАРТИРАНЕ И API (Комуникация с браузъра)
+# ---------------------------------------------------------
 @app.on_event("startup")
 async def startup_event():
     fetch_all_varna_data()
+    # Пускаме сокета да работи на заден фон, без да блокира сървъра!
+    asyncio.create_task(listen_to_livetransport())
 
 @app.get("/api/lines")
 def get_lines_list():
@@ -101,30 +174,11 @@ def get_routes_data():
 
 @app.get("/api/buses")
 def get_buses():
-    try:
-        r = requests.get("https://varnatraffic.com/Ajax/BusTalk", headers=HEADERS, timeout=5)
-        data = r.json()
-        
-        active_buses = {}
-        if data and 'live' in data:
-            for bus in data['live']:
-                line_id = str(bus.get('li'))
-                if line_id in ALL_ROUTES or any(v['name'] == line_id for v in ALL_ROUTES.values()):
-                    actual_id = line_id
-                    for k,v in ALL_ROUTES.items():
-                        if v['name'] == line_id: actual_id = k
-                    
-                    bus_dev = bus.get('v', bus.get('li'))
-                    active_buses[bus_dev] = {
-                        "lat": float(bus.get('la')),
-                        "lon": float(bus.get('lo')),
-                        "color": ALL_ROUTES.get(actual_id, {"color": "#636e72"})["color"],
-                        "line": line_id
-                    }
-            return {"status": "LIVE", "buses": active_buses}
-    except Exception as e:
-        pass
+    """ Фронтендът вика това. Връщаме данните от паметта моментално! """
+    print(f"🌐 [API] Браузърът поиска рейсове -> Връщам {len(ACTIVE_BUSES)} живи машини.")
     
+    if ACTIVE_BUSES:
+        return {"status": "LIVE", "buses": ACTIVE_BUSES}
     return {"status": "OFFLINE", "buses": {}}
 
 @app.get("/api/navigation")
@@ -146,3 +200,8 @@ def get_navigation(u_lat: float, u_lon: float, line_id: str):
         }
     except:
         return {"stop_name": target_stop["name"], "distance": 0, "path": [], "target_stop_coords": [target_stop["lat"], target_stop["lon"]]}
+
+# Казваме на сървъра да отвори index.html, когато напишеш localhost:8000
+@app.get("/")
+def serve_frontend():
+    return FileResponse("index.html")

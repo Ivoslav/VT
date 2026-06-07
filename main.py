@@ -22,6 +22,29 @@ app.add_middleware(
 ALL_ROUTES = {}
 ACTIVE_BUSES = {} # Тук ще държим винаги най-пресните координати!
 
+# 🕵️‍♂️ РЕЧНИК ЗА РАЗКОДИРАНЕ НА ЛИНИИТЕ
+LINE_DICTIONARY = {
+    # --- Линии с потвърдени две посоки ---
+    "TASRUD_61": "31", "TASRUD_62": "31",
+    "TASRUD_20": "109", "TASRUD_21": "109",
+    "TASRUD_12": "20", "TASRUD_13": "20",
+    "TASRUD_148": "148", "TASRUD_149": "148", "TASRUD_48": "148", "TASRUD_23": "148",
+    "TASRUD_409": "409", "TASRUD_410": "409", "TASRUD_09": "409", "TASRUD_81": "409",
+
+    # --- Единични потвърдени (скоро ще хванеш и обратната им посока) ---
+    "TASRUD_5": "9",
+    "TASRUD_6": "12",
+    "TASRUD_7": "14",
+    "TASRUD_17": "41",
+    "TASRUD_24": "82",
+    "TASRUD_25": "83",
+    "TASRUD_53": "10",
+    "TASRUD_59": "18",
+    "TASRUD_60": "7",
+    "TASRUD_67": "209",
+    "TASRUD_76": "17",
+}
+
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     'X-Requested-With': 'XMLHttpRequest',
@@ -124,9 +147,13 @@ async def listen_to_livetransport():
                             azimuth = int(item[7]) if len(item) > 7 else 0
                             speed = int(item[8]) if len(item) > 8 else 0
                             
-                            # Тъй като вътрешните кодове са дълги (TASRUD_61), временно ще показваме
-                            # само числото на картата (напр. 61), докато не ги мапнем към реалните!
-                            display_name = internal_line.replace("TASRUD_", "") 
+                            # 🕵️‍♂️ ПРЕВОД ЧРЕЗ РЕЧНИКА
+                            # Ако кодът (напр. TASRUD_61) е в речника ни, го превеждаме на "148".
+                            # Ако го нямаме още, му слагаме едно ❓ пред цифрата, за да знаем, че го търсим!
+                            if internal_line in LINE_DICTIONARY:
+                                display_name = LINE_DICTIONARY[internal_line]
+                            else:
+                                display_name = internal_line.replace("TASRUD_", "❓") 
                             
                             # Оцветяваме ги: Сини за автобус, Червени за тролей
                             color = "#0984e3" if bus_type == "bus" else "#d63031"

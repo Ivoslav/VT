@@ -16,10 +16,7 @@
         select { width: 100%; padding: 12px; margin-top: 8px; border-radius: 8px; border: 1px solid #dfe4ea; font-size: 15px; }
         .info-panel { background: #f8f9fa; padding: 10px; border-radius: 10px; margin-top: 10px; font-size: 13px; border: 1px solid #eee; }
         
-        /* 🚀 ТАЙНАТА ЗА ПЛАВНОТО ДВИЖЕНИЕ НА ИКОНКИТЕ */
-        .leaflet-marker-icon {
-            transition: transform 2s linear;
-        }
+        /* ВНИМАНИЕ: Нарочно няма CSS transition тук, защото JS движи обектите 60 пъти в секунда! */
     </style>
 </head>
 <body>
@@ -51,11 +48,15 @@
 
     let userPos = [43.2155, 27.9290];
     let userMarker = L.marker(userPos).addTo(map);
-    let busMarkers = {};
+    
+    let busMarkers = {}; 
+    let realBuses = {};  
+    
     let walkLine = L.polyline([], {color: '#f0932b', weight: 4, dashArray: '5, 10'}).addTo(map);
-    let liveInterval = null;
+    
+    let fetchInterval = null;
+    let animationFrameId = null; 
 
-    // Вече ползваме относителни пътища (/api/...)
     async function initApp() {
         try {
             const r = await fetch('/api/lines');
@@ -63,7 +64,6 @@
             const select = document.getElementById('line-select');
             
             lines.sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true}));
-            
             lines.forEach(line => {
                 let opt = document.createElement('option');
                 opt.value = line.id;
@@ -88,13 +88,58 @@
         }
     }
 
-    async function updateBuses() {
+    // --- СТЪПКА 1: ДЪРПАМЕ ИСТИНАТА ---
+    async function fetchBuses() {
         try {
             const r = await fetch('/api/buses');
             const data = await r.json();
+            const now = Date.now();
             
             for (const [id, bus] of Object.entries(data.buses)) {
-                // Създаваме HTML за иконката със стрелка според азимута
+                const oldBus = realBuses[id];
+                
+                // Ако ИМАМЕ НОВИ КООРДИНАТИ от общината (или е съвсем нов автобус)
+                if (!oldBus || oldBus.targetLat !== bus.lat || oldBus.targetLon !== bus.lon) {
+                    
+                    let sLat = bus.lat;
+                    let sLon = bus.lon;
+                    
+                    // Взимаме позицията, на която се намира иконката В МОМЕНТА!
+                    if (busMarkers[id]) {
+                        const currentPos = busMarkers[id].getLatLng();
+                        sLat = currentPos.lat;
+                        sLon = currentPos.lng;
+                        
+                        // Защита от телепорт: Ако автобусът е изчезнал и се появява на 5 километра,
+                        // не го караме да пътува 10 секунди през блоковете, а го телепортираме.
+                        const distSq = Math.pow(bus.lat - sLat, 2) + Math.pow(bus.lon - sLon, 2);
+                        if (distSq > 0.000005) {
+                            sLat = bus.lat;
+                            sLon = bus.lon;
+                        }
+                    }
+                    
+                    // 🎯 Запаметяваме СТАРТА, ЦЕЛТА и ЧАСА на тръгване!
+                    realBuses[id] = {
+                        startLat: sLat,
+                        startLon: sLon,
+                        targetLat: bus.lat,
+                        targetLon: bus.lon,
+                        startTime: now,
+                        speed: bus.speed,
+                        azimuth: bus.azimuth,
+                        color: bus.color,
+                        line: bus.line,
+                        type: bus.type
+                    };
+                } else {
+                    // Ако координатите са същите (рейсът виси на спирка),
+                    // просто му обновяваме скоростта, но НЕ пипаме таймера!
+                    oldBus.speed = bus.speed;
+                    oldBus.azimuth = bus.azimuth;
+                }
+
+                // --- Дизайн на иконката ---
                 const htmlContent = `
                     <div style="position:relative; width: 32px; height: 32px;">
                         <div style="position:absolute; width:100%; height:100%; transform: rotate(${bus.azimuth}deg);">
@@ -105,28 +150,42 @@
                         </div>
                     </div>
                 `;
-
-                const customIcon = L.divIcon({
-                    className: '', // Оставяме празно, за да хване главния CSS
-                    html: htmlContent,
-                    iconSize: [32, 32],
-                    iconAnchor: [16, 16]
-                });
+                const customIcon = L.divIcon({ className: '', html: htmlContent, iconSize: [32, 32], iconAnchor: [16, 16] });
 
                 if (!busMarkers[id]) {
-                    // Нов автобус
                     busMarkers[id] = L.marker([bus.lat, bus.lon], {icon: customIcon}).addTo(map);
-                    busMarkers[id].bindPopup(`<b>Код: ${bus.line}</b><br>Скорост: ${bus.speed} км/ч<br>Тип: ${bus.type === 'trolley' ? 'Тролей 🚎' : 'Автобус 🚌'}`);
                 } else {
-                    // Съществуващ автобус - местим го (ще стане плавно заради CSS) и обновяваме иконката
-                    busMarkers[id].setLatLng([bus.lat, bus.lon]);
                     busMarkers[id].setIcon(customIcon);
-                    busMarkers[id]._popup.setContent(`<b>Код: ${bus.line}</b><br>Скорост: ${bus.speed} км/ч<br>Тип: ${bus.type === 'trolley' ? 'Тролей 🚎' : 'Автобус 🚌'}`);
                 }
             }
-        } catch (e) {
-            console.error("Грешка при дърпане на автобуси:", e);
+        } catch (e) { console.error("Грешка:", e); }
+    }
+
+    // --- СТЪПКА 2: ТВОЯТА 10-СЕКУНДНА МАГИЯ ---
+    function simulateBuses() {
+        const now = Date.now();
+        const ANIMATION_TIME = 10000; // ⏳ Точно 10 секунди живот за всяка анимация!
+
+        for (const [id, bus] of Object.entries(realBuses)) {
+            if (!busMarkers[id]) continue;
+
+            // Смятаме процента: от 0.0 (старт) до 1.0 (пристигнал)
+            let progress = (now - bus.startTime) / ANIMATION_TIME;
+            
+            // Ако 10-те секунди са минали, заковаваме го на целта и чакаме новите данни!
+            if (progress > 1) {
+                progress = 1;
+            }
+
+            // Математиката на времето: Бавно го плъзгаме точно където трябва да е в тази милисекунда
+            const newLat = bus.startLat + (bus.targetLat - bus.startLat) * progress;
+            const newLon = bus.startLon + (bus.targetLon - bus.startLon) * progress;
+
+            busMarkers[id].setLatLng([newLat, newLon]);
+            busMarkers[id].bindPopup(`<b>Линия: ${bus.line}</b><br>Скорост: ${bus.speed} км/ч<br>Тип: ${bus.type === 'trolley' ? 'Тролей 🚎' : 'Автобус 🚌'}`);
         }
+
+        animationFrameId = requestAnimationFrame(simulateBuses);
     }
 
     async function updateNav() {
@@ -144,15 +203,17 @@
     }
 
     function toggleLive() {
-        if (liveInterval) {
-            clearInterval(liveInterval);
-            liveInterval = null;
+        if (fetchInterval) {
+            clearInterval(fetchInterval);
+            cancelAnimationFrame(animationFrameId);
+            fetchInterval = null;
             document.getElementById('live-btn').innerText = "🔴 ВКЛЮЧИ РАДАР";
             document.getElementById('live-btn').style.background = "#0984e3";
         } else {
-            // Вече можем да питаме нашия сървър на всеки 2 секунди, защото е светкавичен!
-            liveInterval = setInterval(updateBuses, 2000);
-            updateBuses();
+            fetchInterval = setInterval(fetchBuses, 3000);
+            fetchBuses();
+            animationFrameId = requestAnimationFrame(simulateBuses);
+            
             document.getElementById('live-btn').innerText = "⏸ ПАУЗА";
             document.getElementById('live-btn').style.background = "#2ed573";
         }

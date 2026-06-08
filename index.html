@@ -16,10 +16,21 @@
         select { width: 100%; padding: 12px; margin-top: 8px; border-radius: 8px; border: 1px solid #dfe4ea; font-size: 15px; }
         .info-panel { background: #f8f9fa; padding: 10px; border-radius: 10px; margin-top: 10px; font-size: 13px; border: 1px solid #eee; }
         
-        /* ВНИМАНИЕ: Нарочно няма CSS transition тук, защото JS движи обектите 60 пъти в секунда! */
+        /* Банер за дрон режима */
+        #follow-banner {
+            display: none; position: absolute; top: 15px; left: 50%; transform: translateX(-50%);
+            z-index: 2000; background: #ff7675; color: white; padding: 12px 25px; border-radius: 30px;
+            font-weight: bold; cursor: pointer; box-shadow: 0 4px 15px rgba(255, 118, 117, 0.4);
+            font-size: 15px; border: 2px solid white; transition: 0.2s;
+        }
+        #follow-banner:hover { background: #d63031; transform: translateX(-50%) scale(1.05); }
     </style>
 </head>
 <body>
+
+<div id="follow-banner" onclick="stopFollowing()">
+    🚁 Следите рейс <span id="followed-bus-name"></span> (Кликни за стоп)
+</div>
 
 <div id="ui">
     <div style="text-align: center; font-size: 20px; font-weight: 900; color: #0984e3; margin-bottom: 10px; letter-spacing: 1px;">🌊 VarnaWave</div>
@@ -46,16 +57,27 @@
     const map = L.map('map', {zoomControl: false}).setView([43.2100, 27.9200], 14);
     L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png').addTo(map);
 
+    // 🧹 Когато затвориш прозорчето (или цъкнеш по картата), спираме дрона И излизаме от Дзен режима
+    map.on('popupclose', function() {
+        stopFollowing();
+        exitZenMode(); 
+    });
+
     let userPos = [43.2155, 27.9290];
     let userMarker = L.marker(userPos).addTo(map);
     
     let busMarkers = {}; 
     let realBuses = {};  
+    let stopMarkers = []; 
     
     let walkLine = L.polyline([], {color: '#f0932b', weight: 4, dashArray: '5, 10'}).addTo(map);
+    let activeRouteLine = L.polyline([], {weight: 6, opacity: 0.7}).addTo(map); 
     
     let fetchInterval = null;
     let animationFrameId = null; 
+    
+    let followedBusId = null; 
+    let activeZenLine = null; // 🧘‍♂️ Пази коя линия разглеждаме в момента
 
     async function initApp() {
         try {
@@ -70,10 +92,39 @@
                 opt.innerHTML = "Линия " + line.name;
                 select.appendChild(opt);
             });
+
+            await loadAllStops();
+
             document.getElementById('data-status').innerText = "✅ СИСТЕМАТА Е ГОТОВА";
             document.getElementById('data-status').style.color = "#2ed573";
         } catch (e) {
             document.getElementById('data-status').innerText = "❌ ГРЕШКА ПРИ ВРЪЗКАТА";
+        }
+    }
+
+    async function loadAllStops() {
+        const r = await fetch('/api/routes_data');
+        const routesData = await r.json();
+        let uniqueStops = {}; 
+        
+        for (const lineId in routesData) {
+            routesData[lineId].stops.forEach(stop => {
+                const key = stop.lat + "_" + stop.lon;
+                if (!uniqueStops[key]) {
+                    uniqueStops[key] = { name: stop.name, lat: stop.lat, lon: stop.lon, lines: [] };
+                }
+                uniqueStops[key].lines.push(lineId);
+            });
+        }
+        
+        for (const key in uniqueStops) {
+            const stop = uniqueStops[key];
+            let m = L.circleMarker([stop.lat, stop.lon], { radius: 4, fillColor: "white", color: "#0984e3", weight: 2, opacity: 1, fillOpacity: 1 })
+            .bindPopup(`<b style="color: #0984e3;">🚏 Спирка:</b><br>${stop.name}`)
+            .addTo(map);
+            
+            m.busLines = stop.lines; 
+            stopMarkers.push(m);     
         }
     }
 
@@ -88,7 +139,58 @@
         }
     }
 
-    // --- СТЪПКА 1: ДЪРПАМЕ ИСТИНАТА ---
+    // 🚁 СТАРТ НА ДЗЕН РЕЖИМА И ДРОНА
+    async function followBus(id, lineId) {
+        followedBusId = id;
+        activeZenLine = lineId;
+        
+        document.getElementById('follow-banner').style.display = 'block';
+        document.getElementById('followed-bus-name').innerText = lineId;
+        
+        // 1. Скриваме рейсовете, които НЕ СА от нашата линия (оставяме всички 148-ци!)
+        for (let bId in busMarkers) {
+            if (realBuses[bId].line === lineId) {
+                busMarkers[bId].setOpacity(1);
+            } else {
+                busMarkers[bId].setOpacity(0);
+            }
+        }
+        
+        // 2. Скриваме спирките, които НЕ СА от тази линия
+        for (let m of stopMarkers) {
+            if (m.busLines.includes(lineId)) {
+                m.setStyle({opacity: 1, fillOpacity: 1}); 
+            } else {
+                m.setStyle({opacity: 0, fillOpacity: 0}); 
+            }
+        }
+        
+        // 3. Чертаем маршрута по улиците
+        try {
+            const r = await fetch(`/api/line_shape/${lineId}`);
+            const data = await r.json();
+            if(data.path && data.path.length > 0) {
+                activeRouteLine.setLatLngs(data.path);
+                activeRouteLine.setStyle({color: data.color || '#0984e3'});
+            }
+        } catch(e) { console.error("Грешка при чертане:", e); }
+    }
+
+    // 🛑 СПИРАМЕ САМО ДРОНА (Камерата се освобождава, но линията остава чиста)
+    function stopFollowing() {
+        followedBusId = null;
+        document.getElementById('follow-banner').style.display = 'none';
+    }
+
+    // 🔙 ИЗЛИЗАНЕ ОТ ДЗЕН РЕЖИМА (Връщаме всичко както си беше)
+    function exitZenMode() {
+        activeZenLine = null;
+        activeRouteLine.setLatLngs([]); // Трием маршрута
+        
+        for (let bId in busMarkers) busMarkers[bId].setOpacity(1);
+        for (let m of stopMarkers) m.setStyle({opacity: 1, fillOpacity: 1});
+    }
+
     async function fetchBuses() {
         try {
             const r = await fetch('/api/buses');
@@ -98,48 +200,23 @@
             for (const [id, bus] of Object.entries(data.buses)) {
                 const oldBus = realBuses[id];
                 
-                // Ако ИМАМЕ НОВИ КООРДИНАТИ от общината (или е съвсем нов автобус)
                 if (!oldBus || oldBus.targetLat !== bus.lat || oldBus.targetLon !== bus.lon) {
-                    
-                    let sLat = bus.lat;
-                    let sLon = bus.lon;
-                    
-                    // Взимаме позицията, на която се намира иконката В МОМЕНТА!
+                    let sLat = bus.lat; let sLon = bus.lon;
                     if (busMarkers[id]) {
                         const currentPos = busMarkers[id].getLatLng();
-                        sLat = currentPos.lat;
-                        sLon = currentPos.lng;
-                        
-                        // Защита от телепорт: Ако автобусът е изчезнал и се появява на 5 километра,
-                        // не го караме да пътува 10 секунди през блоковете, а го телепортираме.
+                        sLat = currentPos.lat; sLon = currentPos.lng;
                         const distSq = Math.pow(bus.lat - sLat, 2) + Math.pow(bus.lon - sLon, 2);
-                        if (distSq > 0.000005) {
-                            sLat = bus.lat;
-                            sLon = bus.lon;
-                        }
+                        if (distSq > 0.000005) { sLat = bus.lat; sLon = bus.lon; }
                     }
-                    
-                    // 🎯 Запаметяваме СТАРТА, ЦЕЛТА и ЧАСА на тръгване!
                     realBuses[id] = {
-                        startLat: sLat,
-                        startLon: sLon,
-                        targetLat: bus.lat,
-                        targetLon: bus.lon,
-                        startTime: now,
-                        speed: bus.speed,
-                        azimuth: bus.azimuth,
-                        color: bus.color,
-                        line: bus.line,
-                        type: bus.type
+                        startLat: sLat, startLon: sLon, targetLat: bus.lat, targetLon: bus.lon,
+                        startTime: now, speed: bus.speed, azimuth: bus.azimuth, color: bus.color,
+                        line: bus.line, type: bus.type
                     };
                 } else {
-                    // Ако координатите са същите (рейсът виси на спирка),
-                    // просто му обновяваме скоростта, но НЕ пипаме таймера!
-                    oldBus.speed = bus.speed;
-                    oldBus.azimuth = bus.azimuth;
+                    oldBus.speed = bus.speed; oldBus.azimuth = bus.azimuth;
                 }
 
-                // --- Дизайн на иконката ---
                 const htmlContent = `
                     <div style="position:relative; width: 32px; height: 32px;">
                         <div style="position:absolute; width:100%; height:100%; transform: rotate(${bus.azimuth}deg);">
@@ -153,36 +230,49 @@
                 const customIcon = L.divIcon({ className: '', html: htmlContent, iconSize: [32, 32], iconAnchor: [16, 16] });
 
                 if (!busMarkers[id]) {
-                    busMarkers[id] = L.marker([bus.lat, bus.lon], {icon: customIcon}).addTo(map);
+                    let marker = L.marker([bus.lat, bus.lon], {icon: customIcon});
+                    
+                    // Ако сме в Дзен режим, но се появи нов автобус от друга линия, го раждаме невидим!
+                    if (activeZenLine && bus.line !== activeZenLine) marker.setOpacity(0);
+                    
+                    marker.addTo(map);
+                    busMarkers[id] = marker;
+                    
+                    busMarkers[id].on('click', () => { followBus(id, bus.line); });
+                    busMarkers[id].bindPopup(`<b>Линия: ${bus.line}</b><br>Скорост: ${bus.speed} км/ч`);
                 } else {
                     busMarkers[id].setIcon(customIcon);
+                    busMarkers[id].setPopupContent(`<b>Линия: ${bus.line}</b><br>Скорост: ${bus.speed} км/ч`);
+                    
+                    // Обновяваме прозрачността, в случай че сме влезли/излезли от Дзен режим
+                    if (activeZenLine && bus.line !== activeZenLine) {
+                        busMarkers[id].setOpacity(0);
+                    } else {
+                        busMarkers[id].setOpacity(1);
+                    }
                 }
             }
-        } catch (e) { console.error("Грешка:", e); }
+        } catch (e) {}
     }
 
-    // --- СТЪПКА 2: ТВОЯТА 10-СЕКУНДНА МАГИЯ ---
     function simulateBuses() {
         const now = Date.now();
-        const ANIMATION_TIME = 10000; // ⏳ Точно 10 секунди живот за всяка анимация!
+        const ANIMATION_TIME = 10000; 
 
         for (const [id, bus] of Object.entries(realBuses)) {
             if (!busMarkers[id]) continue;
 
-            // Смятаме процента: от 0.0 (старт) до 1.0 (пристигнал)
             let progress = (now - bus.startTime) / ANIMATION_TIME;
-            
-            // Ако 10-те секунди са минали, заковаваме го на целта и чакаме новите данни!
-            if (progress > 1) {
-                progress = 1;
-            }
+            if (progress > 1) { progress = 1; }
 
-            // Математиката на времето: Бавно го плъзгаме точно където трябва да е в тази милисекунда
             const newLat = bus.startLat + (bus.targetLat - bus.startLat) * progress;
             const newLon = bus.startLon + (bus.targetLon - bus.startLon) * progress;
 
             busMarkers[id].setLatLng([newLat, newLon]);
-            busMarkers[id].bindPopup(`<b>Линия: ${bus.line}</b><br>Скорост: ${bus.speed} км/ч<br>Тип: ${bus.type === 'trolley' ? 'Тролей 🚎' : 'Автобус 🚌'}`);
+            
+            if (followedBusId === id) {
+                map.setView([newLat, newLon], map.getZoom(), {animate: false});
+            }
         }
 
         animationFrameId = requestAnimationFrame(simulateBuses);
@@ -191,31 +281,22 @@
     async function updateNav() {
         const lineId = document.getElementById('line-select').value;
         if(!lineId) return;
-
         const r = await fetch(`/api/navigation?u_lat=${userPos[0]}&u_lon=${userPos[1]}&line_id=${lineId}`);
         const nav = await r.json();
-        
         document.getElementById('stop-name').innerText = nav.stop_name;
         document.getElementById('dist-val').innerText = Math.round(nav.distance);
         walkLine.setLatLngs(nav.path);
-        
         if(nav.path.length > 0) map.fitBounds(walkLine.getBounds(), {padding: [50, 50]});
     }
 
     function toggleLive() {
         if (fetchInterval) {
-            clearInterval(fetchInterval);
-            cancelAnimationFrame(animationFrameId);
-            fetchInterval = null;
-            document.getElementById('live-btn').innerText = "🔴 ВКЛЮЧИ РАДАР";
-            document.getElementById('live-btn').style.background = "#0984e3";
+            clearInterval(fetchInterval); cancelAnimationFrame(animationFrameId); fetchInterval = null;
+            document.getElementById('live-btn').innerText = "🔴 ВКЛЮЧИ РАДАР"; document.getElementById('live-btn').style.background = "#0984e3";
         } else {
-            fetchInterval = setInterval(fetchBuses, 3000);
-            fetchBuses();
+            fetchInterval = setInterval(fetchBuses, 3000); fetchBuses();
             animationFrameId = requestAnimationFrame(simulateBuses);
-            
-            document.getElementById('live-btn').innerText = "⏸ ПАУЗА";
-            document.getElementById('live-btn').style.background = "#2ed573";
+            document.getElementById('live-btn').innerText = "⏸ ПАУЗА"; document.getElementById('live-btn').style.background = "#2ed573";
         }
     }
 

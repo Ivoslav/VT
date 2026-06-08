@@ -21,17 +21,18 @@ app.add_middleware(
 # Глобална памет
 ALL_ROUTES = {}
 ACTIVE_BUSES = {} # Тук ще държим винаги най-пресните координати!
+LINE_SHAPES_CACHE = {} # Тук ще помним начертаните пътища по улиците
 
 # 🕵️‍♂️ РЕЧНИК ЗА РАЗКОДИРАНЕ НА ЛИНИИТЕ
 LINE_DICTIONARY = {
-    # --- Линии с потвърдени две посоки ---
+    # --- Потвърдени двойни/множествени кодове ---
     "TASRUD_61": "31", "TASRUD_62": "31",
     "TASRUD_20": "109", "TASRUD_21": "109",
-    "TASRUD_12": "20", "TASRUD_13": "20",
     "TASRUD_148": "148", "TASRUD_149": "148", "TASRUD_48": "148", "TASRUD_23": "148",
     "TASRUD_409": "409", "TASRUD_410": "409", "TASRUD_09": "409", "TASRUD_81": "409",
+    "TASRUD_67": "209", "TASRUD_64": "209",
 
-    # --- Единични потвърдени (скоро ще хванеш и обратната им посока) ---
+    # --- Единични потвърдени ---
     "TASRUD_5": "9",
     "TASRUD_6": "12",
     "TASRUD_7": "14",
@@ -41,8 +42,18 @@ LINE_DICTIONARY = {
     "TASRUD_53": "10",
     "TASRUD_59": "18",
     "TASRUD_60": "7",
-    "TASRUD_67": "209",
     "TASRUD_76": "17",
+
+    # --- НОВИТЕ ОТ ДНЕС ---
+    "TASRUD_27": "88",
+    "TASRUD_15": "36",
+    "TASRUD_79": "48",
+    "TASRUD_28": "55",
+    "TASRUD_58": "118",
+
+    # --- ЗА ПРОВЕРКА (Мистерията с 20 и 22) ---
+    "TASRUD_12": "20", 
+    "TASRUD_13": "20", 
 }
 
 HEADERS = {
@@ -227,6 +238,43 @@ def get_navigation(u_lat: float, u_lon: float, line_id: str):
         }
     except:
         return {"stop_name": target_stop["name"], "distance": 0, "path": [], "target_stop_coords": [target_stop["lat"], target_stop["lon"]]}
+
+@app.get("/api/line_shape/{line_id}")
+def get_line_shape(line_id: str):
+    """ Връща точния път по улиците за дадена линия """
+    global LINE_SHAPES_CACHE
+    
+    # Ако вече сме го чертали днес, връщаме го директно за 0.001 секунди!
+    if line_id in LINE_SHAPES_CACHE:
+        return LINE_SHAPES_CACHE[line_id]
+        
+    if line_id not in ALL_ROUTES:
+        return {"error": "Line not found", "path": []}
+        
+    stops = ALL_ROUTES[line_id]["stops"]
+    if not stops:
+        return {"path": []}
+        
+    # Сглобяваме координатите на спирките за OSRM (Ограничаваме до 99 спирки заради лимитите на API-то)
+    coords = ";".join([f"{s['lon']},{s['lat']}" for s in stops[:99]])
+    url = f"http://router.project-osrm.org/route/v1/driving/{coords}?overview=full&geometries=geojson"
+    
+    try:
+        r = requests.get(url, timeout=10).json()
+        if "routes" in r and r["routes"]:
+            # Взимаме точния път по улиците
+            path = [[c[1], c[0]] for c in r["routes"][0]["geometry"]["coordinates"]]
+            color = ALL_ROUTES[line_id]["color"]
+            LINE_SHAPES_CACHE[line_id] = {"path": path, "color": color}
+            return LINE_SHAPES_CACHE[line_id]
+    except Exception as e:
+        print(f"⚠️ OSRM грешка при чертане: {e}")
+        
+    # Ако OSRM се срине, връщаме прави линии като резервен план
+    path = [[s['lat'], s['lon']] for s in stops]
+    color = ALL_ROUTES[line_id]["color"]
+    LINE_SHAPES_CACHE[line_id] = {"path": path, "color": color}
+    return LINE_SHAPES_CACHE[line_id]
 
 # Казваме на сървъра да отвори index.html, когато напишеш localhost:8000
 @app.get("/")
